@@ -657,16 +657,30 @@ try {
 
 # Helper to spawn an external lock-holder process using PowerShell (kept alive until killed or handle closed)
 function Start-LockHolderProcess {
-    param([string]$TargetFile, [switch]$Elevated)
+    param([string]$TargetFile, [switch]$Elevated, [switch]$IsDirectory)
     $readyName = "Local\HandsOffE2EReady_" + [guid]::NewGuid().ToString("N")
-    $script = @"
-`$fs = [System.IO.File]::Open('$($TargetFile.Replace("'", "''"))', [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $escapedTarget = $TargetFile.Replace("'", "''")
+    if ($IsDirectory) {
+        $script = @"
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class DirLock { [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h); public static IntPtr Open(string p) { return CreateFileW(p, 0x80000000u, 3u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero); } }'
+`$hDir = [DirLock]::Open('$escapedTarget')
+if (`$hDir -eq [IntPtr]::Zero -or `$hDir -eq [IntPtr](-1)) { throw "CreateFileW dir failed" }
+`$ev = [System.Threading.EventWaitHandle]::OpenExisting('$readyName')
+[void]`$ev.Set()
+`$ev.Dispose()
+Start-Sleep -Seconds 45
+[void][DirLock]::CloseHandle(`$hDir)
+"@
+    } else {
+        $script = @"
+`$fs = [System.IO.File]::Open('$escapedTarget', [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
 `$ev = [System.Threading.EventWaitHandle]::OpenExisting('$readyName')
 [void]`$ev.Set()
 `$ev.Dispose()
 Start-Sleep -Seconds 45
 `$fs.Dispose()
 "@
+    }
     $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script))
     $ev = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $readyName)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -720,7 +734,8 @@ function Invoke-ExplorerDeleteUiScenario {
         [string]$SelectPath,
         [string]$CheckGonePath,
         [int]$LockHolderPid,
-        [switch]$UseShellOpen
+        [switch]$UseShellOpen,
+        [switch]$UseRecycleDelete
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $screenshotPath = Join-Path $screenshotsDir "$CaseName.png"
@@ -790,9 +805,13 @@ function Invoke-ExplorerDeleteUiScenario {
                 }
             } catch {}
         }
-        [void][HandsOffE2EHelper]::SetForegroundWindow($targetWin)
+        [void][HandsOffE2EHelper]::ForceForeground($targetWin)
         Start-Sleep -Milliseconds 250
-        [System.Windows.Forms.SendKeys]::SendWait("+{DEL}")
+        if ($UseRecycleDelete) {
+            [System.Windows.Forms.SendKeys]::SendWait("{DEL}")
+        } else {
+            [System.Windows.Forms.SendKeys]::SendWait("+{DEL}")
+        }
 
         # Handle optional Shift+Delete confirmation dialog
         $opHwnd = [IntPtr]::Zero
@@ -907,6 +926,31 @@ if ($SkipGuiTests -or $sessionId -eq 0 -or $baselineExplorer.Pids.Count -eq 0) {
             Invoke-ExplorerDeleteUiScenario -CaseName "ui_folder_lock_nested" -SelectPath $lockedFolder -CheckGonePath $lockedFolder -LockHolderPid $holderB.Id
         } finally {
             if ($holderB -and -not $holderB.HasExited) { $holderB.Kill() }
+        }
+
+        # Case B2: Deeply nested folder (0 root files, 3 levels deep) deleted via normal Del (Recycle Bin)
+        $deepParent = Join-Path $tempRoot "deep_recycle_parent"
+        $deepFolder = Join-Path $deepParent "deep_locked_dir"
+        $deepSub = Join-Path $deepFolder "vm_root\Snapshots\guid_slot"
+        New-Item -ItemType Directory -Force -Path $deepSub | Out-Null
+        $deepFile = Join-Path $deepSub "state.vmcx"
+        "vmstate" | Out-File -FilePath $deepFile -Encoding ascii
+        $holderB2 = Start-LockHolderProcess -TargetFile $deepFile
+        try {
+            Invoke-ExplorerDeleteUiScenario -CaseName "ui_folder_recycle_deep_nested" -SelectPath $deepFolder -CheckGonePath $deepFolder -LockHolderPid $holderB2.Id -UseShellOpen -UseRecycleDelete
+        } finally {
+            if ($holderB2 -and -not $holderB2.HasExited) { $holderB2.Kill() }
+        }
+
+        # Case B3: Folder locked directly by an open directory handle (no FILE_SHARE_DELETE)
+        $dirHandleParent = Join-Path $tempRoot "dir_handle_parent"
+        $dirHandleFolder = Join-Path $dirHandleParent "held_dir"
+        New-Item -ItemType Directory -Force -Path $dirHandleFolder | Out-Null
+        $holderB3 = Start-LockHolderProcess -TargetFile $dirHandleFolder -IsDirectory
+        try {
+            Invoke-ExplorerDeleteUiScenario -CaseName "ui_folder_dir_handle_lock" -SelectPath $dirHandleFolder -CheckGonePath $dirHandleFolder -LockHolderPid $holderB3.Id -UseShellOpen -UseRecycleDelete
+        } finally {
+            if ($holderB3 -and -not $holderB3.HasExited) { $holderB3.Kill() }
         }
 
         # Case C: Move file with replace onto a file locked by another process (Ctrl+X -> Ctrl+V -> Replace -> Kill)
@@ -1213,6 +1257,27 @@ if ($SkipGuiTests -or $sessionId -eq 0 -or $baselineExplorer.Pids.Count -eq 0) {
                 Add-CaseResult -Name "ui_elevated_lock" -Status "failed" -Details $_.Exception.Message -DurationSec 0
             } finally {
                 if ($holderE -and -not $holderE.HasExited) { $holderE.Kill() }
+            }
+
+            # Case F: Elevated lock holder on a deeply nested file inside a folder with 0 root files (Del -> Recycle Bin)
+            $elevFolderParent = Join-Path $tempRoot "elevated_folder_parent"
+            $elevFolder = Join-Path $elevFolderParent "elev_deep_dir"
+            $elevSub = Join-Path $elevFolder "VMs\Win11\Snapshots"
+            New-Item -ItemType Directory -Force -Path $elevSub | Out-Null
+            $elevNested = Join-Path $elevSub "vm_state.vmcx"
+            "admin_vm" | Out-File -FilePath $elevNested -Encoding ascii
+            $holderF = Start-LockHolderProcess -TargetFile $elevNested -Elevated
+            try {
+                Invoke-ExplorerDeleteUiScenario -CaseName "ui_elevated_folder_deep_lock" -SelectPath $elevFolder -CheckGonePath $elevFolder -LockHolderPid $holderF.Id -UseShellOpen -UseRecycleDelete
+                Start-Sleep -Milliseconds 500
+                $svcAfterF = Get-Service -Name "HandsOffSvc" -ErrorAction SilentlyContinue
+                if ($svcAfterF -and $svcAfterF.Status -ne "Stopped") {
+                    throw "HandsOffSvc stayed in state '$($svcAfterF.Status)' instead of stopping after folder unlock."
+                }
+            } catch {
+                Add-CaseResult -Name "ui_elevated_folder_deep_lock" -Status "failed" -Details $_.Exception.Message -DurationSec 0
+            } finally {
+                if ($holderF -and -not $holderF.HasExited) { $holderF.Kill() }
             }
         }
     } catch {

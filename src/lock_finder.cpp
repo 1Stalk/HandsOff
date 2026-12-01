@@ -52,7 +52,7 @@ public:
         ResetEvent(ctx_->hDoneEvent);
         SetEvent(ctx_->hWorkEvent);
 
-        if (WaitForSingleObject(ctx_->hDoneEvent, 12) == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(ctx_->hDoneEvent, 4) == WAIT_OBJECT_0) {
             if (ctx_->resultLen > 0 && ctx_->resultLen < 1020) {
                 outPath.assign(ctx_->resultBuf, ctx_->resultLen);
                 return true;
@@ -340,8 +340,10 @@ void ScanKernelFileHandles(
     bool isDirectory,
     bool ignoreCurrentProcess,
     const std::vector<DWORD>& filterPids,
-    Callback&& onMatch)
+    Callback&& onMatch,
+    bool* outSawAccessDenied = nullptr)
 {
+    if (outSawAccessDenied) *outSawAccessDenied = false;
     static auto NtQuerySysInfo = reinterpret_cast<PFN_NtQuerySystemInformation>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
     if (!NtQuerySysInfo) return;
@@ -388,8 +390,15 @@ void ScanKernelFileHandles(
         return a.pid < b.pid;
     });
 
-    HANDLE hSelf = GetCurrentProcess();
-    int totalTimeouts = 0;
+    struct PidHandleGroup {
+        DWORD pid = 0;
+        bool isCritical = false;
+        bool isSessionZero = false;
+        size_t startIdx = 0;
+        size_t endIdx = 0;
+    };
+    std::vector<PidHandleGroup> groups;
+    groups.reserve(128);
 
     for (size_t idx = 0; idx < pidHandles.size();) {
         DWORD pid = pidHandles[idx].pid;
@@ -398,44 +407,215 @@ void ScanKernelFileHandles(
             ++end;
         }
 
+        bool isCritical = false;
+        DWORD sessionId = 1;
+        if (ProcessIdToSessionId(pid, &sessionId) == FALSE) {
+            sessionId = 1;
+        }
         if (filterPids.empty()) {
             std::wstring imgPath;
-            if (QueryProcessImagePath(pid, imgPath) && IsPipeHeavySystemProcess(ExtractFileName(imgPath))) {
-                idx = end;
-                continue;
+            if (QueryProcessImagePath(pid, imgPath)) {
+                std::wstring exeName = ExtractFileName(imgPath);
+                if (IsPipeHeavySystemProcess(exeName)) {
+                    idx = end;
+                    continue;
+                }
+                isCritical = IsCriticalSystemProcess(pid, exeName);
             }
         }
+        groups.push_back({ pid, isCritical, sessionId == 0, idx, end });
+        idx = end;
+    }
 
-        HANDLE hProc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
-        if (!hProc) {
-            idx = end;
+    // Scan interactive non-critical processes first, then Session 0 non-critical services,
+    // and only fall back to critical system services (e.g. svchost.exe) if nothing matched.
+    std::stable_sort(groups.begin(), groups.end(), [](const PidHandleGroup& a, const PidHandleGroup& b) {
+        if (a.isCritical != b.isCritical) return !a.isCritical;
+        if (a.isSessionZero != b.isSessionZero) return !a.isSessionZero;
+        return false;
+    });
+
+    HANDLE hSelf = GetCurrentProcess();
+    size_t totalMatches = 0;
+
+    auto scanRange = [&](bool criticalPass, int maxProcTimeouts, int maxPassTimeouts, DWORD budgetMs) {
+        int passTimeouts = 0;
+        DWORD passStart = GetTickCount();
+
+        for (const auto& g : groups) {
+            if (g.isCritical != criticalPass) continue;
+            if (passTimeouts >= maxPassTimeouts) break;
+            if ((GetTickCount() - passStart) >= budgetMs) break;
+
+            HANDLE hProc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, g.pid);
+            if (!hProc) {
+                if (outSawAccessDenied && GetLastError() == ERROR_ACCESS_DENIED) {
+                    *outSawAccessDenied = true;
+                }
+                continue;
+            }
+
+            int procTimeouts = 0;
+            for (size_t k = g.startIdx; k < g.endIdx; ++k) {
+                ULONG_PTR hVal = pidHandles[k].handleValue;
+                HANDLE hDup = nullptr;
+                if (DuplicateHandle(hProc, reinterpret_cast<HANDLE>(hVal), hSelf, &hDup, 0, FALSE, 0)) {
+                    std::wstring resolvedPath;
+                    bool timedOut = false;
+                    if (SafePathResolver::Instance().QueryFilePath(hDup, resolvedPath, timedOut)) {
+                        std::wstring relPath;
+                        if (MatchesTargetOrInsideDirectory(resolvedPath, normTarget, isDirectory, relPath)) {
+                            onMatch(g.pid, relPath, hVal);
+                            ++totalMatches;
+                        }
+                    }
+                    CloseHandle(hDup);
+
+                    if (timedOut) {
+                        ++passTimeouts;
+                        if (++procTimeouts >= maxProcTimeouts) break;
+                    }
+                }
+            }
+            CloseHandle(hProc);
+        }
+    };
+
+    scanRange(false, 4, 10000, 4500);
+    DWORD pass1Matches = static_cast<DWORD>(totalMatches);
+    if (totalMatches == 0 && filterPids.empty()) {
+        scanRange(true, 2, 16, 400);
+    }
+    {
+        TraceBuilder tb;
+        tb.AppendStr(L"ScanKernelFileHandles groups=");
+        tb.AppendUint(groups.size());
+        tb.AppendStr(L" p1Matches=");
+        tb.AppendUint(pass1Matches);
+        tb.AppendStr(L" totalMatches=");
+        tb.AppendUint(totalMatches);
+        tb.AppendStr(L" accessDenied=");
+        tb.AppendUint((outSawAccessDenied && *outSawAccessDenied) ? 1u : 0u);
+        AppendOptionalTraceLine(tb.Finish());
+    }
+}
+
+std::vector<std::wstring> CollectFilesForRestartManager(const std::wstring& rootDir) {
+    constexpr size_t kMaxRmFiles = 128;
+    constexpr size_t kMaxRmDirs = 512;
+    constexpr DWORD kCollectBudgetMs = 200;
+
+    std::vector<std::wstring> files;
+    std::vector<std::wstring> dirs;
+    dirs.push_back(rootDir);
+
+    DWORD startTick = GetTickCount();
+    for (size_t idx = 0; idx < dirs.size() && idx < kMaxRmDirs && files.size() < kMaxRmFiles; ++idx) {
+        if (idx > 0 && (GetTickCount() - startTick) >= kCollectBudgetMs) {
+            break;
+        }
+
+        const std::wstring& curDir = dirs[idx];
+        WIN32_FIND_DATAW fd = {};
+        HANDLE hFind = FindFirstFileExW(
+            (curDir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+        if (hFind == INVALID_HANDLE_VALUE) {
             continue;
         }
 
-        int procTimeouts = 0;
-        for (size_t k = idx; k < end; ++k) {
-            ULONG_PTR hVal = pidHandles[k].handleValue;
-            HANDLE hDup = nullptr;
-            if (DuplicateHandle(hProc, reinterpret_cast<HANDLE>(hVal), hSelf, &hDup, 0, FALSE, 0)) {
-                std::wstring resolvedPath;
-                bool timedOut = false;
-                if (SafePathResolver::Instance().QueryFilePath(hDup, resolvedPath, timedOut)) {
-                    std::wstring relPath;
-                    if (MatchesTargetOrInsideDirectory(resolvedPath, normTarget, isDirectory, relPath)) {
-                        onMatch(pid, relPath, hVal);
-                    }
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                    dirs.size() < kMaxRmDirs)
+                {
+                    dirs.push_back(curDir + L"\\" + fd.cFileName);
                 }
-                CloseHandle(hDup);
-
-                if (timedOut) {
-                    ++totalTimeouts;
-                    if (++procTimeouts >= 6) break;
+            } else {
+                files.push_back(curDir + L"\\" + fd.cFileName);
+                if (files.size() >= kMaxRmFiles) {
+                    break;
                 }
             }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    return files;
+}
+
+bool ConnectElevationServicePipe(HANDLE& outPipe) {
+    outPipe = INVALID_HANDLE_VALUE;
+    DWORD deadline = GetTickCount() + 1500;
+    bool canExpectPipe = false;
+
+    if (SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+        SC_HANDLE hSvc = OpenServiceW(hScm, kServiceName, SERVICE_START | SERVICE_QUERY_STATUS);
+        if (!hSvc) {
+            DWORD openErr = GetLastError();
+            CloseServiceHandle(hScm);
+            if (openErr == ERROR_SERVICE_DOES_NOT_EXIST) {
+                AppendOptionalTraceLine(L"ConnectElevationServicePipe: service does not exist");
+                return false;
+            }
+            TraceBuilder tb;
+            tb.AppendStr(L"ConnectElevationServicePipe: OpenServiceW err=");
+            tb.AppendUint(openErr);
+            AppendOptionalTraceLine(tb.Finish());
+        } else {
+            for (;;) {
+                if (StartServiceW(hSvc, 0, nullptr)) {
+                    canExpectPipe = true;
+                    break;
+                }
+                DWORD startErr = GetLastError();
+                if (startErr == ERROR_SERVICE_ALREADY_RUNNING) {
+                    canExpectPipe = true;
+                    break;
+                }
+                if (startErr != ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+                    TraceBuilder tb;
+                    tb.AppendStr(L"ConnectElevationServicePipe: StartServiceW err=");
+                    tb.AppendUint(startErr);
+                    AppendOptionalTraceLine(tb.Finish());
+                    break;
+                }
+                if (static_cast<int>(deadline - GetTickCount()) <= 0) break;
+                Sleep(25);
+            }
+            CloseServiceHandle(hSvc);
+            CloseServiceHandle(hScm);
         }
-        CloseHandle(hProc);
-        if (totalTimeouts >= 24) break;
-        idx = end;
+    }
+
+    for (;;) {
+        HANDLE hPipe = CreateFileW(
+            kServicePipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hPipe != INVALID_HANDLE_VALUE) {
+            outPipe = hPipe;
+            return true;
+        }
+        DWORD err = GetLastError();
+        DWORD remaining = deadline - GetTickCount();
+        if (static_cast<int>(remaining) <= 0 || (!canExpectPipe && err == ERROR_FILE_NOT_FOUND)) {
+            TraceBuilder tb;
+            tb.AppendStr(L"ConnectElevationServicePipe: pipe timeout err=");
+            tb.AppendUint(err);
+            AppendOptionalTraceLine(tb.Finish());
+            return false;
+        }
+        if (err == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeW(kServicePipeName, remaining)) return false;
+        } else if (err == ERROR_FILE_NOT_FOUND) {
+            Sleep(25);
+        } else {
+            TraceBuilder tb;
+            tb.AppendStr(L"ConnectElevationServicePipe: CreateFileW err=");
+            tb.AppendUint(err);
+            AppendOptionalTraceLine(tb.Finish());
+            return false;
+        }
     }
 }
 
@@ -445,33 +625,13 @@ bool RequestElevatedServiceUnlock(
     uint32_t* outClosedHandles,
     uint32_t* outTerminatedProcs)
 {
-    if (SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
-        if (SC_HANDLE hSvc = OpenServiceW(hScm, kServiceName, SERVICE_START | SERVICE_QUERY_STATUS)) {
-            StartServiceW(hSvc, 0, nullptr);
-            CloseServiceHandle(hSvc);
-        }
-        CloseServiceHandle(hScm);
-    }
-
     HANDLE hPipe = INVALID_HANDLE_VALUE;
-    DWORD deadline = GetTickCount() + 800;
-    for (;;) {
-        hPipe = CreateFileW(kServicePipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (hPipe != INVALID_HANDLE_VALUE) break;
-        DWORD err = GetLastError();
-        DWORD remaining = deadline - GetTickCount();
-        if (static_cast<int>(remaining) <= 0) return false;
-        if (err == ERROR_PIPE_BUSY) {
-            if (!WaitNamedPipeW(kServicePipeName, remaining)) return false;
-        } else if (err == ERROR_FILE_NOT_FOUND) {
-            Sleep(25);
-        } else {
-            return false;
-        }
+    if (!ConnectElevationServicePipe(hPipe)) {
+        return false;
     }
 
     ElevationUnlockRequest req = {};
-    req.magic = 0x484F4646;
+    req.magic = kElevationUnlockMagic;
     req.mode = static_cast<uint32_t>(mode);
     wcsncpy_s(req.targetPath, targetPath.c_str(), _TRUNCATE);
 
@@ -489,15 +649,57 @@ bool RequestElevatedServiceUnlock(
     return ok;
 }
 
+bool RequestElevatedServiceScan(
+    const std::wstring& targetPath,
+    bool ignoreCurrentProcess,
+    ElevationScanResponse& outResp)
+{
+    ZeroMemory(&outResp, sizeof(outResp));
+    HANDLE hPipe = INVALID_HANDLE_VALUE;
+    if (!ConnectElevationServicePipe(hPipe)) {
+        return false;
+    }
+
+    ElevationScanRequest req = {};
+    req.magic = kElevationScanMagic;
+    req.flags = ignoreCurrentProcess ? 1u : 0u;
+    wcsncpy_s(req.targetPath, targetPath.c_str(), _TRUNCATE);
+
+    DWORD ioBytes = 0;
+    bool ok = false;
+    bool wrote = WriteFile(hPipe, &req, sizeof(req), &ioBytes, nullptr) && ioBytes == sizeof(req);
+    bool readOk = wrote && ReadFile(hPipe, &outResp, sizeof(outResp), &ioBytes, nullptr) && ioBytes == sizeof(outResp);
+    if (readOk) {
+        ok = (outResp.success != 0);
+    }
+    {
+        TraceBuilder tb;
+        tb.AppendStr(L"RequestElevatedServiceScan ok=");
+        tb.AppendUint(ok ? 1u : 0u);
+        tb.AppendStr(L" count=");
+        tb.AppendUint(outResp.count);
+        tb.AppendStr(L" err=");
+        tb.AppendUint(ok ? 0u : GetLastError());
+        AppendOptionalTraceLine(tb.Finish());
+    }
+    CloseHandle(hPipe);
+    return ok;
+}
+
 SlimMutex g_cacheMutex;
 std::wstring g_cachedPath;
 bool g_cachedIgnoreSelf = false;
+bool g_cachedAllowElev = false;
 DWORD g_cachedTick = 0;
 std::vector<LockedProcessInfo> g_cachedResults;
 
 } // namespace
 
-std::vector<LockedProcessInfo> LockFinder::FindLocks(const std::wstring& targetPath, bool ignoreCurrentProcess) {
+std::vector<LockedProcessInfo> LockFinder::FindLocks(
+    const std::wstring& targetPath,
+    bool ignoreCurrentProcess,
+    bool allowElevationFallback)
+{
     if (targetPath.empty()) return {};
     EnableDebugPrivilege();
 
@@ -509,6 +711,7 @@ std::vector<LockedProcessInfo> LockFinder::FindLocks(const std::wstring& targetP
         SlimLockGuard lock(g_cacheMutex);
         if (GetTickCount() - g_cachedTick < 1200 &&
             g_cachedIgnoreSelf == ignoreCurrentProcess &&
+            g_cachedAllowElev == allowElevationFallback &&
             EqualsCaseInsensitive(g_cachedPath, normTarget) &&
             !g_cachedResults.empty())
         {
@@ -575,24 +778,13 @@ std::vector<LockedProcessInfo> LockFinder::FindLocks(const std::wstring& targetP
         CloseHandle(hSnap);
     }
 
-    // Stage 2: Windows Restart Manager API
+    // Stage 2: Windows Restart Manager API (bounded recursive traversal for directories)
     if (isDirectory || results.empty()) {
         std::vector<std::wstring> rmFiles;
         if (!isDirectory) {
             rmFiles.push_back(normTarget);
         } else {
-            WIN32_FIND_DATAW fd = {};
-            HANDLE hFind = FindFirstFileExW((normTarget + L"\\*").c_str(), FindExInfoBasic, &fd,
-                                            FindExSearchNameMatch, nullptr, 0);
-            if (hFind != INVALID_HANDLE_VALUE) {
-                do {
-                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                        rmFiles.push_back(normTarget + L"\\" + fd.cFileName);
-                        if (rmFiles.size() >= 24) break;
-                    }
-                } while (FindNextFileW(hFind, &fd));
-                FindClose(hFind);
-            }
+            rmFiles = CollectFilesForRestartManager(normTarget);
         }
 
         if (!rmFiles.empty()) {
@@ -633,10 +825,49 @@ std::vector<LockedProcessInfo> LockFinder::FindLocks(const std::wstring& targetP
         for (const auto& info : results) filterPids.push_back(info.pid);
     }
 
+    bool sawAccessDenied = false;
     ScanKernelFileHandles(normTarget, isDirectory, ignoreCurrentProcess, filterPids,
         [&](DWORD pid, const std::wstring& relPath, ULONG_PTR handleVal) {
             addOrUpdate(pid, relPath, handleVal, L"");
-        });
+        },
+        &sawAccessDenied);
+
+    // Stage 4: On-demand elevated scan fallback via HandsOffSvc when unprivileged scanning
+    // hit ERROR_ACCESS_DENIED and found no external blockers (e.g. elevated directory handle).
+    bool hasNonSelfBlocker = std::any_of(results.begin(), results.end(), [currentPid](const LockedProcessInfo& info) {
+        return !info.isSelfExplorer && info.pid != currentPid;
+    });
+    if (allowElevationFallback && !hasNonSelfBlocker && sawAccessDenied) {
+        ElevationScanResponse scanResp = {};
+        if (RequestElevatedServiceScan(normTarget, ignoreCurrentProcess, scanResp)) {
+            uint32_t count = std::min<uint32_t>(scanResp.count, kMaxElevationScanEntries);
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& e = scanResp.entries[i];
+                if (e.pid == 0 || (ignoreCurrentProcess && e.pid == currentPid)) continue;
+                addOrUpdate(
+                    e.pid,
+                    e.lockedRelativePath,
+                    0,
+                    e.appDescription[0] != L'\0' ? e.appDescription : e.processName);
+                auto it = std::find_if(results.begin(), results.end(), [&](const LockedProcessInfo& info) {
+                    return info.pid == e.pid;
+                });
+                if (it != results.end()) {
+                    if (e.processName[0] != L'\0' &&
+                        (it->processName == L"System" || EqualsCaseInsensitive(it->processName, it->appDescription)))
+                    {
+                        it->processName = e.processName;
+                    }
+                    if (e.appDescription[0] != L'\0') {
+                        it->appDescription = e.appDescription;
+                    }
+                    if (e.isSystemCritical != 0) it->isSystemCritical = true;
+                    if (e.isSelfExplorer != 0)   it->isSelfExplorer = true;
+                    it->remoteHandleCount = std::max(it->remoteHandleCount, e.handleCount);
+                }
+            }
+        }
+    }
 
     if (results.size() > 1) {
         results.erase(
@@ -656,6 +887,7 @@ std::vector<LockedProcessInfo> LockFinder::FindLocks(const std::wstring& targetP
         SlimLockGuard lock(g_cacheMutex);
         g_cachedPath = normTarget;
         g_cachedIgnoreSelf = ignoreCurrentProcess;
+        g_cachedAllowElev = allowElevationFallback;
         g_cachedTick = GetTickCount();
         g_cachedResults = results;
     }

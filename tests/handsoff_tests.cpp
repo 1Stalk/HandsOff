@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <iostream>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <string>
@@ -25,16 +26,16 @@ void Check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) Check(!!(expr), #expr, __LINE__)
 
-int RunHoldFileWorker(const wchar_t* filePath, const wchar_t* readyEventName) {
-    HANDLE hFile = CreateFileW(
-        filePath,
-        GENERIC_READ | GENERIC_WRITE,
-        0,
+int RunHoldWorker(const wchar_t* targetPath, const wchar_t* readyEventName, bool isDirectory) {
+    HANDLE hTarget = CreateFileW(
+        targetPath,
+        isDirectory ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE),
+        isDirectory ? (FILE_SHARE_READ | FILE_SHARE_WRITE) : 0,
         nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
+        isDirectory ? OPEN_EXISTING : OPEN_ALWAYS,
+        isDirectory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL,
         nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) {
+    if (hTarget == INVALID_HANDLE_VALUE) {
         return 2;
     }
 
@@ -46,7 +47,7 @@ int RunHoldFileWorker(const wchar_t* filePath, const wchar_t* readyEventName) {
 
     // Bounded wait so an orphaned worker never lingers indefinitely.
     Sleep(30000);
-    CloseHandle(hFile);
+    CloseHandle(hTarget);
     return 0;
 }
 
@@ -75,6 +76,19 @@ void TestStringAndPathHelpers() {
 
     CHECK(sizeof(ElevationUnlockRequest) == sizeof(uint32_t) * 2 + 1024 * sizeof(wchar_t));
     CHECK(sizeof(ElevationUnlockResponse) == sizeof(uint32_t) * 4);
+    CHECK(sizeof(ElevationScanRequest) == sizeof(ElevationUnlockRequest));
+    CHECK(sizeof(ElevationScanResponse) == sizeof(uint32_t) * 3 + kMaxElevationScanEntries * sizeof(ElevationScanEntry));
+
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(kServiceSddl, SDDL_REVISION_1, &pSd, nullptr) != FALSE);
+    CHECK(pSd != nullptr);
+    if (pSd) {
+        BOOL present = FALSE, defaulted = FALSE;
+        PACL pDacl = nullptr;
+        CHECK(GetSecurityDescriptorDacl(pSd, &present, &pDacl, &defaulted) != FALSE);
+        CHECK(present && pDacl != nullptr);
+        LocalFree(pSd);
+    }
 }
 
 void TestFormatBlockerSummary() {
@@ -128,8 +142,9 @@ void TestShouldUseHandleOnlyUnlock() {
     CHECK(!LockFinder::ShouldUseHandleOnlyUnlock({ appProc }));
 }
 
-bool SpawnLockHolder(
-    const std::wstring& filePath,
+bool SpawnLockHolderWithFlag(
+    const wchar_t* flag,
+    const std::wstring& targetPath,
     const std::wstring& eventName,
     PROCESS_INFORMATION& outPi,
     HANDLE& outEvent)
@@ -145,7 +160,7 @@ bool SpawnLockHolder(
         return false;
     }
 
-    std::wstring cmdLine = L"\"" + std::wstring(selfExe) + L"\" --hold-file \"" + filePath + L"\" \"" + eventName + L"\"";
+    std::wstring cmdLine = L"\"" + std::wstring(selfExe) + L"\" " + flag + L" \"" + targetPath + L"\" \"" + eventName + L"\"";
     std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
     mutableCmd.push_back(L'\0');
 
@@ -169,6 +184,24 @@ bool SpawnLockHolder(
         return false;
     }
     return true;
+}
+
+bool SpawnLockHolder(
+    const std::wstring& filePath,
+    const std::wstring& eventName,
+    PROCESS_INFORMATION& outPi,
+    HANDLE& outEvent)
+{
+    return SpawnLockHolderWithFlag(L"--hold-file", filePath, eventName, outPi, outEvent);
+}
+
+bool SpawnDirLockHolder(
+    const std::wstring& dirPath,
+    const std::wstring& eventName,
+    PROCESS_INFORMATION& outPi,
+    HANDLE& outEvent)
+{
+    return SpawnLockHolderWithFlag(L"--hold-dir", dirPath, eventName, outPi, outEvent);
 }
 
 void CleanupChild(PROCESS_INFORMATION& pi, HANDLE& hEvent) {
@@ -308,6 +341,94 @@ void TestFindLocksAndUnlockIntegration() {
         CleanupChild(pi, hReady);
         RemoveDirectoryW(subDir.c_str());
         RemoveDirectoryW(folderTarget.c_str());
+    }
+
+    // Sub-test D: Deeply nested folder lock (0 root files, 3 levels deep + >24 sibling files)
+    {
+        std::wstring deepRoot = tempDir + L"\\deep_root";
+        std::wstring lvl1 = deepRoot + L"\\vm_data";
+        std::wstring lvl2 = lvl1 + L"\\snapshots";
+        std::wstring lvl3 = lvl2 + L"\\guid_dir";
+        std::wstring noiseDir = deepRoot + L"\\noise";
+        CHECK(CreateDirectoryW(deepRoot.c_str(), nullptr) != FALSE);
+        CHECK(CreateDirectoryW(lvl1.c_str(), nullptr) != FALSE);
+        CHECK(CreateDirectoryW(lvl2.c_str(), nullptr) != FALSE);
+        CHECK(CreateDirectoryW(lvl3.c_str(), nullptr) != FALSE);
+        CHECK(CreateDirectoryW(noiseDir.c_str(), nullptr) != FALSE);
+
+        std::vector<std::wstring> noiseFiles;
+        for (int i = 0; i < 30; ++i) {
+            std::wstring nf = noiseDir + L"\\f" + std::to_wstring(i) + L".txt";
+            HANDLE h = CreateFileW(nf.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            noiseFiles.push_back(std::move(nf));
+        }
+
+        std::wstring deepFile = lvl3 + L"\\state.vmcx";
+        std::wstring eventName = L"Local\\HandsOffTestReadyDeep_" + std::to_wstring(GetCurrentProcessId());
+        PROCESS_INFORMATION pi = {};
+        HANDLE hReady = nullptr;
+
+        if (SpawnLockHolder(deepFile, eventName, pi, hReady)) {
+            auto locks = LockFinder::FindLocks(deepRoot, true);
+            bool foundDeepLocker = false;
+            for (const auto& l : locks) {
+                if (l.pid == pi.dwProcessId &&
+                    EqualsCaseInsensitive(l.lockedRelativePath, L"vm_data\\snapshots\\guid_dir\\state.vmcx"))
+                {
+                    foundDeepLocker = true;
+                    break;
+                }
+            }
+            CHECK(foundDeepLocker);
+
+            uint32_t closed = 0, killed = 0;
+            CHECK(LockFinder::UnlockTarget(deepRoot, locks, UnlockMode::CloseHandlesOnly, &closed, &killed, false));
+            CHECK(closed > 0);
+            CHECK(DeleteFileW(deepFile.c_str()) != FALSE);
+        } else {
+            CHECK(false && "Failed to spawn lock-holder child process (deep folder test)");
+        }
+        CleanupChild(pi, hReady);
+        for (const auto& nf : noiseFiles) DeleteFileW(nf.c_str());
+        RemoveDirectoryW(noiseDir.c_str());
+        RemoveDirectoryW(lvl3.c_str());
+        RemoveDirectoryW(lvl2.c_str());
+        RemoveDirectoryW(lvl1.c_str());
+        RemoveDirectoryW(deepRoot.c_str());
+    }
+
+    // Sub-test E: Direct directory handle lock (no FILE_SHARE_DELETE)
+    {
+        std::wstring dirTarget = tempDir + L"\\direct_dir_lock";
+        CHECK(CreateDirectoryW(dirTarget.c_str(), nullptr) != FALSE);
+
+        std::wstring eventName = L"Local\\HandsOffTestReadyDirHandle_" + std::to_wstring(GetCurrentProcessId());
+        PROCESS_INFORMATION pi = {};
+        HANDLE hReady = nullptr;
+
+        if (SpawnDirLockHolder(dirTarget, eventName, pi, hReady)) {
+            CHECK(RemoveDirectoryW(dirTarget.c_str()) == FALSE);
+            auto locks = LockFinder::FindLocks(dirTarget, true);
+            bool foundDirLocker = false;
+            for (const auto& l : locks) {
+                if (l.pid == pi.dwProcessId && !l.handleValues.empty()) {
+                    foundDirLocker = true;
+                    break;
+                }
+            }
+            CHECK(foundDirLocker);
+
+            uint32_t closed = 0, killed = 0;
+            CHECK(LockFinder::UnlockTarget(dirTarget, locks, UnlockMode::CloseHandlesOnly, &closed, &killed, false));
+            CHECK(closed > 0);
+            CHECK(killed == 0);
+            CHECK(RemoveDirectoryW(dirTarget.c_str()) != FALSE);
+        } else {
+            CHECK(false && "Failed to spawn dir-lock-holder child process");
+        }
+        CleanupChild(pi, hReady);
+        RemoveDirectoryW(dirTarget.c_str());
     }
 
     CHECK(LockFinder::FindLocks(tempDir + L"\\nonexistent_target_98765", true).empty());
@@ -755,7 +876,12 @@ int main() {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 4 && _wcsicmp(argv[1], L"--hold-file") == 0) {
-        int rc = RunHoldFileWorker(argv[2], argv[3]);
+        int rc = RunHoldWorker(argv[2], argv[3], false);
+        LocalFree(argv);
+        return rc;
+    }
+    if (argv && argc >= 4 && _wcsicmp(argv[1], L"--hold-dir") == 0) {
+        int rc = RunHoldWorker(argv[2], argv[3], true);
         LocalFree(argv);
         return rc;
     }

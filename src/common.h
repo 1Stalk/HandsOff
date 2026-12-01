@@ -54,6 +54,7 @@ inline constexpr const wchar_t* kRunRegistrySubKey      = L"Software\\Microsoft\
 inline constexpr const wchar_t* kRunValueName           = L"HandsOff";
 inline constexpr const wchar_t* kServiceName            = L"HandsOffSvc";
 inline constexpr const wchar_t* kServiceDisplay         = L"HandsOff On-Demand Unlock Service";
+inline constexpr const wchar_t* kServiceSddl            = L"D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)";
 inline constexpr const wchar_t* kServicePipeName        = L"\\\\.\\pipe\\HandsOffElevationPipe";
 inline constexpr const wchar_t* kUnloadEventName        = L"Local\\HandsOffUnloadEvent";
 inline constexpr const wchar_t* kBarWindowClass         = L"HandsOffActionBarWnd";
@@ -74,6 +75,10 @@ enum class UnlockMode : uint32_t {
     KillProcessAndCloseHandles = 2
 };
 
+inline constexpr uint32_t kElevationUnlockMagic    = 0x484F4646u; // 'HOFF'
+inline constexpr uint32_t kElevationScanMagic      = 0x484F5343u; // 'HOSC'
+inline constexpr uint32_t kMaxElevationScanEntries = 16;
+
 #pragma pack(push, 1)
 struct ElevationUnlockRequest {
     uint32_t magic;      // 0x484F4646 ('HOFF')
@@ -86,6 +91,29 @@ struct ElevationUnlockResponse {
     uint32_t closedHandles;
     uint32_t terminatedProcesses;
     uint32_t errorCode;
+};
+
+struct ElevationScanRequest {
+    uint32_t magic;      // 0x484F5343 ('HOSC')
+    uint32_t flags;      // bit 0: ignoreCurrentProcess
+    wchar_t  targetPath[1024];
+};
+
+struct ElevationScanEntry {
+    uint32_t pid;
+    uint32_t handleCount;
+    uint32_t isSystemCritical;
+    uint32_t isSelfExplorer;
+    wchar_t  processName[128];
+    wchar_t  appDescription[256];
+    wchar_t  lockedRelativePath[260];
+};
+
+struct ElevationScanResponse {
+    uint32_t success;
+    uint32_t count;
+    uint32_t errorCode;
+    ElevationScanEntry entries[kMaxElevationScanEntries];
 };
 #pragma pack(pop)
 

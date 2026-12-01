@@ -457,6 +457,38 @@ extern "C" BOOL STDAPICALLTYPE HandsOffServiceUnlock(
     return ok ? TRUE : FALSE;
 }
 
+extern "C" BOOL STDAPICALLTYPE HandsOffServiceScan(
+    LPCWSTR targetPath,
+    uint32_t flags,
+    ElevationScanResponse* outResp)
+{
+    if (!targetPath || !*targetPath || !outResp) return FALSE;
+    ZeroMemory(outResp, sizeof(*outResp));
+
+    bool ignoreSelf = (flags & 1u) != 0;
+    auto locks = LockFinder::FindLocks(targetPath, ignoreSelf, false);
+    LockFinder::Shutdown();
+
+    uint32_t count = static_cast<uint32_t>(
+        std::min<size_t>(locks.size(), kMaxElevationScanEntries));
+    outResp->success = 1;
+    outResp->count = count;
+    outResp->errorCode = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& src = locks[i];
+        auto& dst = outResp->entries[i];
+        dst.pid = src.pid;
+        dst.handleCount = static_cast<uint32_t>(
+            std::max<size_t>(src.handleValues.size(), src.remoteHandleCount));
+        dst.isSystemCritical = src.isSystemCritical ? 1u : 0u;
+        dst.isSelfExplorer = src.isSelfExplorer ? 1u : 0u;
+        wcsncpy_s(dst.processName, src.processName.c_str(), _TRUNCATE);
+        wcsncpy_s(dst.appDescription, src.appDescription.c_str(), _TRUNCATE);
+        wcsncpy_s(dst.lockedRelativePath, src.lockedRelativePath.c_str(), _TRUNCATE);
+    }
+    return TRUE;
+}
+
 using PFN_HandsOffOutputCallback = void(STDAPICALLTYPE*)(LPCWSTR text, void* userCtx);
 
 extern "C" int STDAPICALLTYPE HandsOffCliLockAction(
@@ -497,7 +529,7 @@ extern "C" int STDAPICALLTYPE HandsOffCliLockAction(
                 out += L" (";
                 out += l.appDescription;
                 out += L") | Handles: ";
-                AppendUint(out, l.handleValues.size());
+                AppendUint(out, std::max<size_t>(l.handleValues.size(), l.remoteHandleCount));
                 if (!l.lockedRelativePath.empty()) {
                     out += L" | SubItem: ";
                     out += l.lockedRelativePath;

@@ -10,6 +10,7 @@ struct LockedProcessInfo {
     std::wstring appDescription;
     std::wstring lockedRelativePath;
     std::vector<ULONG_PTR> handleValues;
+    uint32_t remoteHandleCount = 0;
     HWND mainWindow = nullptr;
     bool isSystemCritical = false;
     bool isSelfExplorer = false;
@@ -17,7 +18,10 @@ struct LockedProcessInfo {
 
 namespace LockFinder {
 
-std::vector<LockedProcessInfo> FindLocks(const std::wstring& targetPath, bool ignoreCurrentProcess = false);
+std::vector<LockedProcessInfo> FindLocks(
+    const std::wstring& targetPath,
+    bool ignoreCurrentProcess = false,
+    bool allowElevationFallback = true);
 
 std::wstring FormatBlockerSummary(const std::vector<LockedProcessInfo>& locks);
 

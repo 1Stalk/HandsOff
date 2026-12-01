@@ -1,5 +1,6 @@
 #include "common.h"
 #include "gui.h"
+#include <sddl.h>
 #include <shellapi.h>
 
 namespace HandsOff {
@@ -52,10 +53,17 @@ void RunOnDemandPipeServer() {
     SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
     SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
 
+    static_assert(sizeof(ElevationScanRequest) == sizeof(ElevationUnlockRequest),
+                  "Elevation request structs must have matching size");
+    constexpr DWORD kMaxRespSize = static_cast<DWORD>(
+        sizeof(ElevationScanResponse) > sizeof(ElevationUnlockResponse)
+            ? sizeof(ElevationScanResponse)
+            : sizeof(ElevationUnlockResponse));
+
     HANDLE hPipe = CreateNamedPipeW(
         kServicePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        4, sizeof(ElevationUnlockResponse), sizeof(ElevationUnlockRequest), 500, &sa);
+        4, kMaxRespSize, sizeof(ElevationUnlockRequest), 500, &sa);
     if (hPipe == INVALID_HANDLE_VALUE) return;
 
     HANDLE hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -81,32 +89,60 @@ void RunOnDemandPipeServer() {
     }
 
     if (connected) {
-        ElevationUnlockRequest req = {};
+        union {
+            ElevationUnlockRequest unlock;
+            ElevationScanRequest scan;
+        } req = {};
         DWORD bytesRead = 0;
         if (PipeReadOverlapped(hPipe, hEvent, &req, sizeof(req), &bytesRead) &&
-            bytesRead == sizeof(req) &&
-            req.magic == 0x484F4646)
+            bytesRead == sizeof(req))
         {
-            req.targetPath[1023] = L'\0';
-            uint32_t closed = 0, killed = 0;
-            bool ok = false;
             std::wstring dllPath = GetSiblingDllPath();
-            if (HMODULE hDll = LoadLibraryW(dllPath.c_str())) {
-                using PFN_HandsOffServiceUnlock = BOOL(STDAPICALLTYPE*)(LPCWSTR, uint32_t, uint32_t*, uint32_t*);
-                if (auto pUnlock = reinterpret_cast<PFN_HandsOffServiceUnlock>(
-                        GetProcAddress(hDll, "HandsOffServiceUnlock")))
-                {
-                    ok = (pUnlock(req.targetPath, req.mode, &closed, &killed) != FALSE);
+            HMODULE hDll = LoadLibraryW(dllPath.c_str());
+
+            if (req.unlock.magic == kElevationUnlockMagic) {
+                req.unlock.targetPath[1023] = L'\0';
+                uint32_t closed = 0, killed = 0;
+                bool ok = false;
+                if (hDll) {
+                    using PFN_HandsOffServiceUnlock = BOOL(STDAPICALLTYPE*)(LPCWSTR, uint32_t, uint32_t*, uint32_t*);
+                    if (auto pUnlock = reinterpret_cast<PFN_HandsOffServiceUnlock>(
+                            GetProcAddress(hDll, "HandsOffServiceUnlock")))
+                    {
+                        ok = (pUnlock(req.unlock.targetPath, req.unlock.mode, &closed, &killed) != FALSE);
+                    }
                 }
-                FreeLibrary(hDll);
+                ElevationUnlockResponse resp = {
+                    ok ? 1u : 0u, closed, killed, ok ? 0u : GetLastError()
+                };
+                DWORD bytesWritten = 0;
+                if (PipeWriteOverlapped(hPipe, hEvent, &resp, sizeof(resp), &bytesWritten)) {
+                    FlushFileBuffers(hPipe);
+                }
+            } else if (req.scan.magic == kElevationScanMagic) {
+                req.scan.targetPath[1023] = L'\0';
+                ElevationScanResponse resp = {};
+                bool ok = false;
+                if (hDll) {
+                    using PFN_HandsOffServiceScan = BOOL(STDAPICALLTYPE*)(LPCWSTR, uint32_t, ElevationScanResponse*);
+                    if (auto pScan = reinterpret_cast<PFN_HandsOffServiceScan>(
+                            GetProcAddress(hDll, "HandsOffServiceScan")))
+                    {
+                        ok = (pScan(req.scan.targetPath, req.scan.flags, &resp) != FALSE);
+                    }
+                }
+                if (!ok) {
+                    resp.success = 0;
+                    resp.errorCode = GetLastError();
+                }
+                DWORD bytesWritten = 0;
+                if (PipeWriteOverlapped(hPipe, hEvent, &resp, sizeof(resp), &bytesWritten)) {
+                    FlushFileBuffers(hPipe);
+                }
             }
 
-            ElevationUnlockResponse resp = {
-                ok ? 1u : 0u, closed, killed, ok ? 0u : GetLastError()
-            };
-            DWORD bytesWritten = 0;
-            if (PipeWriteOverlapped(hPipe, hEvent, &resp, sizeof(resp), &bytesWritten)) {
-                FlushFileBuffers(hPipe);
+            if (hDll) {
+                FreeLibrary(hDll);
             }
         }
         DisconnectNamedPipe(hPipe);
@@ -417,6 +453,31 @@ void HotUnloadFromRunningExplorer() {
             return true;
         });
     }
+
+    for (int i = 0; i < 60; ++i) {
+        bool anyLoaded = false;
+        ForEachExplorerPid([&](DWORD pid) {
+            if (FindHandsOffModuleInPid(pid) != nullptr) {
+                anyLoaded = true;
+                return false;
+            }
+            return true;
+        });
+        if (!anyLoaded) break;
+        Sleep(25);
+    }
+}
+
+void AllowInteractiveServiceStart(SC_HANDLE hSvc) {
+    if (!hSvc) return;
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kServiceSddl, SDDL_REVISION_1, &pSd, nullptr) &&
+        pSd)
+    {
+        SetServiceObjectSecurity(hSvc, DACL_SECURITY_INFORMATION, pSd);
+        LocalFree(pSd);
+    }
 }
 
 bool RegisterOnDemandService() {
@@ -427,11 +488,15 @@ bool RegisterOnDemandService() {
     SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
     if (!hScm) return false;
 
-    SC_HANDLE hSvc = OpenServiceW(hScm, kServiceName, SERVICE_CHANGE_CONFIG);
+    SC_HANDLE hSvc = OpenServiceW(hScm, kServiceName, SERVICE_CHANGE_CONFIG | WRITE_DAC);
+    if (!hSvc) {
+        hSvc = OpenServiceW(hScm, kServiceName, SERVICE_CHANGE_CONFIG);
+    }
     if (hSvc) {
         ChangeServiceConfigW(hSvc, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
                              SERVICE_ERROR_IGNORE, cmdLine.c_str(),
                              nullptr, nullptr, nullptr, nullptr, nullptr, kServiceDisplay);
+        AllowInteractiveServiceStart(hSvc);
         CloseServiceHandle(hSvc);
         CloseServiceHandle(hScm);
         return true;
@@ -441,7 +506,10 @@ bool RegisterOnDemandService() {
                           SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE,
                           cmdLine.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
     bool ok = (hSvc != nullptr);
-    if (hSvc) CloseServiceHandle(hSvc);
+    if (hSvc) {
+        AllowInteractiveServiceStart(hSvc);
+        CloseServiceHandle(hSvc);
+    }
     CloseServiceHandle(hScm);
     return ok;
 }

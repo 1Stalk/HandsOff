@@ -7,4 +7,5 @@ EXPORTS
     HandsOffInitializeHook
     HandsOffRemoveHook
     HandsOffServiceUnlock
+    HandsOffServiceScan
     HandsOffCliLockAction
