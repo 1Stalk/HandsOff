@@ -1,6 +1,7 @@
 # Local documentation, research notes & references
 .docs/
 .reference/
+scripts
 
 # Generated design snapshots & headless UI captures
 design_snapshots/
